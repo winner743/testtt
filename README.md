@@ -1,2 +1,3 @@
-# testtt
-Website deployed via GitHub Pages
+# Testtt
+
+Hosted on GitHub Pages.
