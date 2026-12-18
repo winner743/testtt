@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WNR HUB token admin (keep local, do not publish)</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px 16px 48px; font-family: system-ui, sans-serif; background: #14121f; color: #ecebf5; max-width: 720px; margin-inline: auto; }
+  h1 { font-size: 1.4rem; } label { display: block; margin: 16px 0 6px; font-weight: 600; font-size: .92rem; }
+  input, textarea { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid #4a4478; background: #12101e; color: #fff; font: .9rem ui-monospace, Menlo, Consolas, monospace; }
+  textarea { min-height: 130px; }
+  button { margin: 10px 8px 0 0; padding: 12px 16px; border: 0; border-radius: 10px; color: #fff; font: 600 .95rem inherit; background: #7a4fd0; cursor: pointer; }
+  .small { color: #a9a5c7; font-size: .82rem; line-height: 1.5; }
+  #status { margin-top: 10px; min-height: 1.2em; font-size: .9rem; color: #7ee2a8; }
+</style>
+</head>
+<body>
+  <h1>WNR HUB token admin</h1>
+  <p class="small">Run this file locally (open it from your phone/PC). Do not upload it to GitHub Pages.
+  It turns your APK link + tokens into <b>vault.json</b>, where the link is encrypted with each token.</p>
+
+  <label for="url">APK link (GitHub Release asset, must be public)</label>
+  <input id="url" placeholder="https://github.com/USER/REPO/releases/download/apk/WNR_HUB.apk">
+
+  <label for="tokens">Tokens, one per line. Optional: TOKEN | 2027-01-31 | note</label>
+  <textarea id="tokens" spellcheck="false"></textarea>
+  <button id="gen">Add 5 random tokens</button>
+  <button id="build">Build vault.json</button>
+
+  <div id="status"></div>
+  <label for="out">vault.json</label>
+  <textarea id="out" readonly></textarea>
+  <button id="save">Download vault.json</button>
+
+<script>
+// CRYPTO-START
+const ITER_DEFAULT = 200000;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const b64 = {
+  to: (buf) => { let s = ''; for (const b of new Uint8Array(buf)) s += String.fromCharCode(b); return btoa(s); },
+  from: (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0)),
+};
+const normToken = (t) => String(t).trim().toUpperCase();
+async function deriveKey(token, salt, iter) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(normToken(token)), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function sealEntry(token, payload, iter) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(token, salt, iter);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(payload)));
+  return { s: b64.to(salt), i: b64.to(iv), c: b64.to(ct) };
+}
+async function openEntry(token, entry, iter) {
+  try {
+    const key = await deriveKey(token, b64.from(entry.s), iter);
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64.from(entry.i) }, key, b64.from(entry.c));
+    return JSON.parse(dec.decode(pt));
+  } catch (e) {
+    return null; // wrong token (GCM tag mismatch) or damaged entry
+  }
+}
+// CRYPTO-END
+
+const $ = (id) => document.getElementById(id);
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
+
+function randomToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  let s = '';
+  for (let i = 0; i < 16; i++) { s += ALPHABET[bytes[i] % ALPHABET.length]; if (i % 4 === 3 && i < 15) s += '-'; }
+  return s;
+}
+
+$('gen').addEventListener('click', () => {
+  const lines = Array.from({ length: 5 }, randomToken).join('\n');
+  $('tokens').value = ($('tokens').value.trim() ? $('tokens').value.trim() + '\n' : '') + lines;
+});
+
+$('build').addEventListener('click', async () => {
+  const status = (t, bad) => { $('status').textContent = t; $('status').style.color = bad ? '#ff8fa3' : '#7ee2a8'; };
+  const url = $('url').value.trim();
+  if (!url.startsWith('https://')) return status('APK link must start with https://', true);
+  const rows = $('tokens').value.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!rows.length) return status('Add at least one token.', true);
+
+  const entries = [];
+  const seen = new Set();
+  for (const row of rows) {
+    const [tok, exp, note] = row.split('|').map((x) => (x || '').trim());
+    const token = normToken(tok);
+    if (token.length < 8) return status('Token too short (min 8 chars): ' + tok, true);
+    if (seen.has(token)) return status('Duplicate token: ' + token, true);
+    seen.add(token);
+    if (exp && !/^\d{4}-\d{2}-\d{2}$/.test(exp)) return status('Expiry must be YYYY-MM-DD: ' + exp, true);
+    status('Encrypting ' + (entries.length + 1) + '/' + rows.length + '...');
+    const payload = { url };
+    if (exp) payload.exp = exp;
+    if (note) payload.note = note;
+    entries.push(await sealEntry(token, payload, ITER_DEFAULT));
+  }
+  // Self-check: the first token must open the first entry before you publish anything.
+  const first = normToken(rows[0].split('|')[0]);
+  const check = await openEntry(first, entries[0], ITER_DEFAULT);
+  if (!check || check.url !== url) return status('Self-check failed, do not publish.', true);
+
+  $('out').value = JSON.stringify({ v: 1, iter: ITER_DEFAULT, entries }, null, 1);
+  status('Done: ' + entries.length + ' token(s). Self-check passed. Upload vault.json next to index.html.');
+});
+
+$('save').addEventListener('click', () => {
+  if (!$('out').value) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([$('out').value], { type: 'application/json' }));
+  a.download = 'vault.json';
+  a.click();
+});
+</script>
+</body>
+</html>
